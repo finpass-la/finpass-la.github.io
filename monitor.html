@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="lo">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ດ່ານສາກົນຂົວມິດຕະພາບ ແຫ່ງທີ 1 — ສະຖິຕິ Realtime</title>
+<style>html,body{margin:0;height:100%;background:#060b16}</style>
+</head>
+<body>
+<script>
+(function () {
+  if (window.__FPRT) return; window.__FPRT = true;
+  const API = 'https://finpass-logger.finlink.la/logger';
+  const KEY = 'fpRT.v1';
+  const CPS = ['R5C10', 'LAVLP'];
+  const CP_LABEL = { ALL: 'ລວມທັງໝົດ (R5C10 + LAVLP)', R5C10: 'ຂົວມິດຕະພາບ ແຫ່ງທີ 1 (R5C10)', LAVLP: 'ທ່າບົກ-ທ່ານາແລ້ງ (LAVLP)' };
+  const CP_NAME = { ALL: 'ດ່ານສາກົນຂົວມິດຕະພາບ ແຫ່ງທີ 1 + ທ່າບົກ-ທ່ານາແລ້ງ', R5C10: 'ດ່ານສາກົນຂົວມິດຕະພາບ ແຫ່ງທີ 1', LAVLP: 'ທ່າບົກ-ທ່ານາແລ້ງ' };
+  const CP_CODE = { ALL: 'R5C10 + LAVLP', R5C10: 'R5C10', LAVLP: 'LAVLP' };
+  const POLL_MS = 1000;           // poll every second while the checkpoint is open
+  const POLL_CLOSED_MS = 30000;   // poll slowly while closed
+  const OPEN_H = 6, CLOSE_H = 22; // ດ່ານເປີດ 06:00–22:00
+  const WIN_FROM = '05:30:00', WIN_TO = '22:30:00'; // backfill window (30-min buffer each side)
+  const isOpen = (d = new Date()) => d.getHours() >= OPEN_H && d.getHours() < CLOSE_H;
+
+  // ---------- auth: reuse the logger page's own authorization header ----------
+  // ---------- auth: FinPass token (JWT) pasted once, valid ~12 h ----------
+  const TKEY = 'fpRT.token';
+  const jwtOf = txt => { const m = String(txt || '').match(/eyJ[\w-]+\.[\w-]+\.[\w-]+/); return m ? m[0] : null; };
+  const expOf = jwt => { try { return JSON.parse(atob(jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000; } catch (e) { return 0; } };
+  let TOKEN = null, TEXP = 0, AUTH = null;
+  function setToken(jwt) { TOKEN = jwt; TEXP = jwt ? expOf(jwt) : 0; AUTH = jwt && TEXP > Date.now() ? 'Bearer ' + jwt : null; try { jwt ? localStorage.setItem(TKEY, jwt) : localStorage.removeItem(TKEY); } catch (e) {} }
+  try { const t = localStorage.getItem(TKEY); if (t) setToken(t); } catch (e) {}
+  // one-click handoff: the "ເປີດ Monitor" bookmark opens this page as  ...#t=<token>  (hash never reaches any server)
+  { const h = jwtOf(decodeURIComponent(location.hash || '')); if (h && expOf(h) > Date.now()) setToken(h); if (location.hash) history.replaceState(null, '', location.pathname + location.search); }
+  setInterval(() => { if (AUTH && TEXP && Date.now() > TEXP) { AUTH = null; showLogin('Token ໝົດອາຍຸແລ້ວ — ກະລຸນາກັອບ Token ໃໝ່'); } }, 10000);
+
+  // ---------- helpers ----------
+  const pad = n => String(n).padStart(2, '0');
+  const dstr = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  const secOf = t => { const [h, m, s] = t.split(':').map(Number); return h * 3600 + m * 60 + s; };
+  const tOf = x => { x = Math.max(0, Math.min(86399, x)); return pad(Math.floor(x / 3600)) + ':' + pad(Math.floor(x % 3600 / 60)) + ':' + pad(x % 60); };
+  const fmt = n => Math.round(n || 0).toLocaleString('en-US');
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const addDays = (ds, k) => { const d = new Date(ds + 'T12:00:00'); d.setDate(d.getDate() + k); return dstr(d); };
+
+  // ---------- state ----------
+  // S.map: terminal -> checkpoint ; S.days[date][cp] = aggregate ; S.today = {date, last, recs:{nonce:[tid,lane,amt,veh,ppl,time]}}
+  let S = { map: { K0056: 'LAVLP' }, days: {}, today: null, cp: 'ALL' };
+  try { const j = JSON.parse(localStorage.getItem(KEY)); if (j) S = Object.assign(S, j); } catch (e) {}
+  let saveT = 0;
+  const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }, 500); };
+
+  const T = {}; // transient per-date: request/response pairing + seen log ids
+  const tr = d => T[d] || (T[d] = { reqs: {}, ok: {}, ids: new Set() });
+  const newCtx = date => ({ date, last: '00:00:00', recs: {}, full: false });
+
+  function parseData(m) { const i = m.indexOf('DATA:'); if (i < 0) return null; try { return JSON.parse(m.slice(i + 5)); } catch (e) { return null; } }
+
+  function processRows(ctx, rows) {
+    const t = tr(ctx.date); let added = 0;
+    for (const r of rows) {
+      if (t.ids.has(r.ID)) continue; t.ids.add(r.ID);
+      if (r.TXTIME > ctx.last) ctx.last = r.TXTIME;
+      const m = r.MESSAGE || '';
+      const cp = m.match(/"checkpoint_id": "([^"]+)"/);
+      if (cp && r.TID && S.map[r.TID] !== cp[1]) S.map[r.TID] = cp[1];
+      const u = m.match(/URL: (\S+)/);
+      if (!u || !/\/kiosk\/checkout$/.test(u[1])) continue;
+      const nm = m.match(/NONCE: (\S+)/); if (!nm) continue;
+      const nonce = nm[1];
+      if (m.indexOf('HTTP REQUEST') >= 0) {
+        const d = parseData(m); if (!d) continue;
+        let veh = 0, ppl = 0;
+        for (const doc of d.documents || []) { if (doc.type === 'VEHICLE') veh++; else ppl++; }
+        t.reqs[nonce] = [r.TID, d.lane, +d.total_amount || 0, veh, ppl, r.TXTIME];
+      } else if (m.indexOf('HTTP RESPONSE') >= 0 && /STATUS: 200/.test(m) && /Checkout successful|"transaction_id"/.test(m)) {
+        t.ok[nonce] = 1;
+      }
+      if (t.reqs[nonce] && t.ok[nonce] && !ctx.recs[nonce]) { ctx.recs[nonce] = t.reqs[nonce]; added++; }
+    }
+    return added;
+  }
+
+  async function q(date, from, to) {
+    while (!AUTH) { showLogin(); await sleep(1000); }
+    const res = await fetch(API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', authorization: AUTH },
+      body: JSON.stringify({ lastid: 0, type: 'Filter', tag: 'HTTP', level: '', tid: '', fromDate: date + ' ' + from, toDate: date + ' ' + to })
+    });
+    if (res.status === 401 || res.status === 403) { AUTH = null; showLogin('Token ໃຊ້ບໍ່ໄດ້ ຫຼື ໝົດອາຍຸ — ກະລຸນາກັອບ Token ໃໝ່'); throw new Error('auth'); }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+
+  // Logger returns the LATEST 200 rows inside [from,to]; page backwards until we pass `from`.
+  async function syncRange(ctx, fromT, toT, onProg, stop) {
+    const fromS = secOf(fromT), span = Math.max(1, secOf(toT) - fromS);
+    let to = toT, added = 0;
+    for (let guard = 0; guard < 20000; guard++) {
+      if (stop && stop()) return -1;
+      const a = await q(ctx.date, fromT, to);
+      added += processRows(ctx, a);
+      if (a.length < 200) break;
+      let nt = a.reduce((m, r) => (r.TXTIME < m ? r.TXTIME : m), '99:99:99');
+      if (nt >= to) nt = tOf(secOf(to) - 1);
+      if (secOf(nt) <= fromS) { if (secOf(nt) === fromS && nt !== to) { to = nt; continue; } break; }
+      to = nt;
+      onProg && onProg(1 - (secOf(to) - fromS) / span);
+    }
+    return added;
+  }
+
+  // Split a long range into 30-min windows and fetch several in parallel (much faster backfill).
+  async function syncParallel(ctx, fromT, toT, onProg, stop, conc = 5) {
+    const chunks = []; const a = secOf(fromT), b = secOf(toT);
+    for (let s = a; s <= b; s += 1800) chunks.push([tOf(s), tOf(Math.min(b, s + 1799))]);
+    chunks.reverse(); // newest first
+    let i = 0, done = 0, aborted = false;
+    async function worker() {
+      while (i < chunks.length && !aborted) {
+        const [f, t] = chunks[i++];
+        for (let tries = 0; ; tries++) {
+          try { if ((await syncRange(ctx, f, t, null, stop)) === -1) aborted = true; break; }
+          catch (e) { if (tries >= 3) throw e; await sleep(1500); }
+        }
+        done++; onProg && onProg(done / chunks.length);
+      }
+    }
+    await Promise.all(Array.from({ length: conc }, worker));
+    return aborted ? -1 : 0;
+  }
+
+  const EMPTY = () => ({ rev: 0, vin: 0, vout: 0, pin: 0, pout: 0, n: 0 });
+  function aggByCp(recs) {
+    const out = {};
+    for (const k in recs) {
+      const [tid, lane, amt, veh, ppl] = recs[k];
+      const cp = S.map[tid] || '?';
+      const a = out[cp] || (out[cp] = EMPTY());
+      a.rev += amt; a.n++;
+      if (lane === 'INBOUND') { a.vin += veh; a.pin += ppl; } else { a.vout += veh; a.pout += ppl; }
+    }
+    return out;
+  }
+  const sel = () => (S.cp === 'ALL' ? CPS : [S.cp]);
+  function sumSel(byCp) { const s = EMPTY(); for (const cp of sel()) { const a = byCp && byCp[cp]; if (a) for (const k in s) s[k] += a[k] || 0; } return s; }
+  function plus(a, b) { const s = EMPTY(); for (const k in s) s[k] = (a[k] || 0) + (b[k] || 0); return s; }
+
+  async function finalizeDay(ctx) {
+    try { await syncRange(ctx, tOf(secOf(ctx.last) - 60), '23:59:59'); } catch (e) {}
+    S.days[ctx.date] = aggByCp(ctx.recs); delete T[ctx.date]; save();
+  }
+
+  // ---------- live loop ----------
+  let status = 'ກຳລັງເຊື່ອມຕໍ່...', live = false, todayProg = null, lastUpdate = null;
+  async function start() {
+    const today = dstr(new Date());
+    if (S.today && S.today.date !== today) { await finalizeDay(S.today); S.today = null; }
+    if (!S.today || !S.today.full) {
+      S.today = newCtx(today);
+      status = 'ກຳລັງດຶງຂໍ້ມູນມື້ນີ້ ຕັ້ງແຕ່ 00:00...';
+      todayProg = 0; render();
+      const n = new Date();
+      await syncParallel(S.today, WIN_FROM, tOf(Math.min(secOf(WIN_TO), n.getHours() * 3600 + n.getMinutes() * 60 + n.getSeconds() + 60)), p => { todayProg = p; render(); });
+      S.today.full = true;
+    } else {
+      // resume: fetch the gap since the last saved time in parallel (fast even after hours away)
+      status = 'ກຳລັງຕໍ່ຂໍ້ມູນ...'; todayProg = 0; render();
+      const n = new Date();
+      await syncParallel(S.today, tOf(secOf(S.today.last) - 120), tOf(n.getHours() * 3600 + n.getMinutes() * 60 + n.getSeconds() + 60), p => { todayProg = p; render(); });
+    }
+    todayProg = null; live = true; save(); render();
+    backfill('year'); // fill past days automatically in the background (newest first, resumable)
+    // Fire a poll every second without waiting for the previous one (a request takes ~1s),
+    // max 2 in flight; row processing is idempotent (dedup by log ID / nonce).
+    let inflight = 0, rolling = false;
+    const tick = async () => {
+      if (inflight >= 2 || rolling) return;
+      inflight++;
+      try {
+        const now = dstr(new Date());
+        if (now !== S.today.date) { rolling = true; try { await finalizeDay(S.today); S.today = newCtx(now); S.today.full = true; } finally { rolling = false; } }
+        const add = await syncRange(S.today, tOf(secOf(S.today.last) - 5), '23:59:59');
+        live = true; status = 'LIVE'; lastUpdate = new Date();
+        if (add) save();
+        render();
+      } catch (e) { live = false; status = e.message === 'auth' ? 'ລໍຖ້າ Token...' : 'ເຊື່ອມຕໍ່ບໍ່ໄດ້ — ລອງໃໝ່'; render(); }
+      finally { inflight--; }
+    };
+    for (;;) { tick(); await sleep(isOpen() ? POLL_MS : POLL_CLOSED_MS); }
+  }
+
+  // ---------- history backfill (month / year), resumable per day ----------
+  let bf = null; // {label, done, total, day, stop}
+  async function backfill(scope) {
+    if (bf) { bf.stop = true; return; }
+    const today = dstr(new Date());
+    const startD = scope === 'year' ? today.slice(0, 4) + '-01-01' : today.slice(0, 7) + '-01';
+    const days = []; for (let d = addDays(today, -1); d >= startD; d = addDays(d, -1)) if (!S.days[d]) days.push(d);
+    bf = { label: scope === 'year' ? 'ປີນີ້' : 'ເດືອນນີ້', done: 0, total: days.length, day: '', stop: false };
+    render();
+    for (const d of days) {
+      if (bf.stop) break;
+      bf.day = d; render();
+      const ctx = newCtx(d);
+      try {
+        const r = await syncParallel(ctx, WIN_FROM, WIN_TO, p => { bf.dayProg = p; render(); }, () => bf.stop);
+        if (r === -1) break;
+        S.days[d] = aggByCp(ctx.recs); save();
+      } catch (e) { await sleep(3000); }
+      delete T[d]; bf.done++; render();
+    }
+    bf = null; render();
+  }
+
+  // ---------- UI ----------
+  const CSS = `
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Lao:wght@400;600;700&family=Roboto+Mono:wght@600;700&family=Barlow+Condensed:wght@600;700&display=swap');
+  #fprt-btn{position:fixed;right:18px;bottom:18px;z-index:2147483646;background:#0d1626;color:#f5c542;border:1px solid #f5c542;border-radius:999px;padding:10px 16px;font:600 14px 'Noto Sans Lao',sans-serif;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.4)}
+  #fprt-btn .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-right:8px;animation:fprtp 1.4s infinite}
+  /* ---- full-screen, fits any screen (TV / PC / tablet / phone) ---- */
+  #fprt{--line:rgba(148,163,184,.12);--mut:#8796ad;position:fixed;inset:0;z-index:2147483647;background:radial-gradient(1100px 520px at 12% -12%,rgba(245,197,66,.08),transparent 60%),radial-gradient(900px 560px at 110% 115%,rgba(45,212,191,.07),transparent 60%),#060b16;color:#eef3fb;font-family:'Noto Sans Lao',sans-serif;display:none;--g:clamp(6px,1.4vmin,22px);padding:var(--g);box-sizing:border-box;overflow:hidden}
+  #fprt *{box-sizing:border-box}
+  #fprt.open{display:flex;flex-direction:column}
+  #fprt .wrap{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--g)}
+  #fprt .hdr{flex:none;display:flex;align-items:center;gap:clamp(6px,1.2vmin,18px);flex-wrap:wrap}
+  #fprt .brand{flex:1;min-width:max-content;display:flex;align-items:center;gap:clamp(8px,1.2vmin,18px)}
+  #fprt .logo{width:clamp(34px,5.4vmin,80px);height:clamp(34px,5.4vmin,80px);border-radius:28%;display:grid;place-items:center;color:#1b1400;background:linear-gradient(135deg,#ffdc7a,#e0a91f);box-shadow:0 6px 22px rgba(245,197,66,.28)}
+  #fprt .logo svg{width:62%;height:62%;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  #fprt h1{font-size:clamp(20px,4.6vmin,76px);font-weight:700;margin:0;line-height:1.25;letter-spacing:.2px}
+  #fprt .sub1{font-size:clamp(12px,2.1vmin,32px);font-weight:600;color:var(--mut);line-height:1.3}
+  #fprt .upd{font-size:clamp(12px,2vmin,30px);color:#8a9bb5;font-family:'Roboto Mono','Noto Sans Lao',monospace}
+  #fprt select,#fprt .b{background:linear-gradient(180deg,#16233a,#0f1a2c);color:#eef3fb;border:1px solid var(--line);border-radius:10px;padding:.45em .8em;font:700 clamp(12px,1.9vmin,30px) 'Noto Sans Lao',sans-serif;cursor:pointer}
+  #fprt .b:hover{border-color:#f5c542}
+  #fprt .st{display:inline-flex;align-items:center;gap:.5em;font-size:clamp(12px,2.1vmin,32px);font-weight:700;padding:.4em .9em;border-radius:999px;background:#0f1a2c;border:1px solid var(--line);white-space:nowrap}
+  #fprt #fprt-open::before{content:'';width:.6em;height:.6em;border-radius:50%;background:currentColor}
+  #fprt .st i{width:.7em;height:.7em;border-radius:50%;background:#64748b}
+  #fprt .st.on i{background:#22c55e;box-shadow:0 0 .6em #22c55e;animation:fprtp 1.4s infinite}
+  #fprt .card{--ac:#f5c542;position:relative;border:1px solid var(--line);background:radial-gradient(120% 90% at 100% 0%,color-mix(in srgb,var(--ac) 10%,transparent),transparent 55%),linear-gradient(180deg,#101c30,#0a1323);box-shadow:0 10px 30px rgba(0,0,0,.25);transition:box-shadow .6s,border-color .6s;border-radius:clamp(10px,1.5vmin,22px);padding:clamp(8px,1.6vmin,28px) clamp(10px,2vmin,34px);display:flex;flex-direction:column;min-height:0;min-width:0;container-type:size;overflow:hidden}
+  #fprt .card::before{content:'';position:absolute;left:0;right:0;top:0;height:clamp(2px,.38vmin,5px);background:linear-gradient(90deg,var(--ac),color-mix(in srgb,var(--ac) 15%,transparent))}
+  #fprt .y{--ac:#f5c542}#fprt .g{--ac:#2dd4bf}#fprt .o{--ac:#fb923c}
+  #fprt .card.pulse{border-color:color-mix(in srgb,var(--ac) 50%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--ac) 25%,transparent),0 0 38px color-mix(in srgb,var(--ac) 16%,transparent)}
+  #fprt .ttl{color:var(--ac);display:flex;align-items:center;gap:.55em}
+  #fprt .ic{width:1.9em;height:1.9em;border-radius:.55em;display:grid;place-items:center;background:color-mix(in srgb,var(--ac) 14%,transparent);flex:none}
+  #fprt .ic svg{width:1.1em;height:1.1em;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+  #fprt .ttl small{font-size:.72em;font-weight:500;color:var(--mut);padding:.1em .65em;border:1px solid var(--line);border-radius:999px}
+  #fprt .ttl{flex:none;font-weight:700;font-size:max(15px,min(5.2cqw,16cqh));line-height:1.25}
+  #fprt .big .ttl{font-size:max(15px,min(2.3cqw,12cqh))}
+  #fprt .row{flex:1;min-height:0;display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(6px,1.5vmin,24px);align-items:center}
+  #fprt .row>div+div{border-left:1px dashed var(--line);padding-left:clamp(6px,1.5vmin,24px)}
+  #fprt .row>div:first-child .v{color:#fff;text-shadow:0 0 28px color-mix(in srgb,var(--ac) 30%,transparent)}
+  #fprt .row>div+div .v{color:#d3dcea}
+  #fprt .lbl{font-size:max(12px,min(4.2cqw,12cqh));color:#a3b1c6;line-height:1.25;font-weight:700;margin-bottom:.15em}
+  #fprt .big .lbl{font-size:max(12px,min(1.9cqw,9cqh))}
+  #fprt .row>div:first-child .lbl{color:var(--ac)}
+  #fprt .v{font-family:'Barlow Condensed','Roboto Mono',sans-serif;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.01em;line-height:1;white-space:nowrap;font-size:max(12px,min(calc(28cqw / (var(--n,9) * .47)),36cqh));transition:color .4s}
+  #fprt .big .v{font-size:max(12px,min(calc(28cqw / (var(--n,14) * .47)),44cqh))}
+  #fprt .row .v.flash{color:#fde68a}
+  #fprt .cov{font-size:max(10px,min(2.3cqw,6cqh));color:#64748b;line-height:1.3;min-height:1.3em}
+  #fprt #fprt-tp{flex:none}
+  #fprt .note{font-size:max(11px,min(1.5cqw,7cqh));color:#a3b1c6;font-weight:600;margin-top:.4em}
+  #fprt .bar{height:4px;background:#1e2b42;border-radius:2px;margin-top:.5em;overflow:hidden}
+  #fprt .bar b{display:block;height:100%;background:#f5c542;transition:width .3s}
+  #fprt .big{flex:1.1 1 0}
+  #fprt .grid{flex:2 1 0;min-height:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:var(--g)}
+  @container (max-height:120px){#fprt .cov,#fprt .note{display:none}}
+  /* portrait screens (phone / tablet upright): stack the 4 cards */
+  @media (max-aspect-ratio:4/5){
+    #fprt .big{flex:1 1 0}
+    #fprt .grid{flex:4 1 0;grid-template-columns:1fr;grid-template-rows:repeat(4,1fr)}
+    #fprt .brand{min-width:100%}
+    /* revenue: one line per period so long numbers can stay large */
+    #fprt .big{flex:1.3 1 0}
+    #fprt .big .row{grid-template-columns:1fr;align-content:space-evenly;align-items:center;gap:0}
+    #fprt .big .row>div+div{border-left:0;padding-left:0;border-top:1px dashed var(--line);padding-top:.3em}
+    #fprt .big .row>div{display:grid;grid-template-columns:auto 1fr;grid-template-areas:"l v" "c v";column-gap:1em;align-items:center}
+    #fprt .big .ttl{font-size:max(15px,min(5.4cqw,9cqh))}
+    #fprt .big .lbl{font-size:max(12px,min(4.4cqw,7cqh))}
+    #fprt .big .note{font-size:max(11px,min(3.4cqw,5cqh))}
+    #fprt .big .lbl{grid-area:l}#fprt .big .cov{grid-area:c}
+    #fprt .big .v{grid-area:v;justify-self:end;font-size:max(12px,min(calc(70cqw / (var(--n,14) * .47)),22cqh))}
+  }
+  /* very small screens: allow scrolling instead of shrinking too far */
+  @media (max-height:420px),(max-width:360px){
+    #fprt{overflow:auto}
+    #fprt .wrap{flex:none}
+    #fprt .big{flex:none;height:46vh;min-height:130px}
+    #fprt .grid{flex:none;grid-template-rows:repeat(2,minmax(120px,42vh))}
+  }
+  @media (max-height:420px) and (max-aspect-ratio:4/5),(max-width:360px){#fprt .grid{grid-template-rows:repeat(4,140px)}}
+  #fprt-login{position:absolute;inset:0;z-index:5;display:none;place-items:center;background:rgba(4,8,16,.86);backdrop-filter:blur(6px);padding:16px;overflow:auto}
+  #fprt-login.show{display:grid}
+  #fprt-login .lgc{width:min(640px,100%);background:linear-gradient(180deg,#101c30,#0a1323);border:1px solid var(--line);border-radius:18px;padding:clamp(16px,3vmin,32px);font-size:clamp(14px,1.9vmin,20px);line-height:1.7}
+  #fprt-login .brand{margin-bottom:12px}
+  #fprt-login h1{font-size:clamp(18px,2.8vmin,30px)}
+  #fprt-login ol{padding-left:1.3em;margin:10px 0}
+  #fprt-login a{color:#f5c542}
+  #fprt-login .bmk{display:inline-block;background:linear-gradient(135deg,#ffdc7a,#e0a91f);color:#1b1400;font-weight:700;padding:.15em .8em;border-radius:999px;text-decoration:none;cursor:grab}
+  #fprt-login textarea{width:100%;background:#060b16;color:#eef3fb;border:1px solid #2a3a55;border-radius:10px;padding:10px;font:13px 'Roboto Mono',monospace;resize:vertical}
+  #fprt-login .lgrow{display:flex;align-items:center;gap:12px;margin-top:10px}
+  #fprt-login .go{background:linear-gradient(135deg,#ffdc7a,#e0a91f);color:#1b1400;border:0}
+  #fprt-login .lgerr{color:#fb923c;font-weight:600}
+  #fprt-login .lgmsg{color:#fb923c;font-weight:700}
+  #fprt-login .lgnote{color:var(--mut);font-size:.85em;margin-top:10px}
+  @keyframes fprtp{0%,100%{opacity:1}50%{opacity:.35}}`;
+
+  const IC = {
+    bridge: '<svg viewBox="0 0 24 24"><path d="M2 16h20M4 16V9M20 16V9M4 9c3 0 5 4 8 4s5-4 8-4M8 16v-3.6M12 16v-3M16 16v-3.6"/></svg>',
+    coin: '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg>',
+    car: '<svg viewBox="0 0 24 24"><path d="M4 16v-3.5l2.2-5A2 2 0 0 1 8 6.3h8a2 2 0 0 1 1.8 1.2l2.2 5V16H4z"/><path d="M4.5 12.5h15"/><circle cx="7.5" cy="18" r="1.8"/><circle cx="16.5" cy="18" r="1.8"/></svg>',
+    ppl: '<svg viewBox="0 0 24 24"><circle cx="9" cy="7.5" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6.5 6.5-6.5s6.5 2.9 6.5 6.5"/><circle cx="17" cy="8.5" r="2.6"/><path d="M17 13.5c2.6 0 4.5 2 4.5 4.8"/></svg>'
+  };
+  let root, prev = {};
+  function mount() {
+    if (root) return;
+    const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
+    root = document.createElement('div'); root.id = 'fprt'; document.body.appendChild(root);
+    root.innerHTML = `<div class="wrap">
+      <div class="hdr">
+        <div class="brand"><div class="logo">${IC.bridge}</div><div><h1 id="fprt-h1">ດ່ານສາກົນຂົວມິດຕະພາບ ແຫ່ງທີ 1</h1><div class="sub1" id="fprt-sub"></div></div></div>
+        <span class="st" id="fprt-open"></span>
+        <span class="st" id="fprt-st"><i></i><span></span></span>
+        <select id="fprt-cp">${['ALL', ...CPS].map(c => `<option value="${c}">${CP_LABEL[c]}</option>`).join('')}</select>
+        <span class="upd" id="fprt-upd"></span>
+        <button class="b" id="fprt-fs">⛶ ເຕັມຈໍ</button>
+        <button class="b" id="fprt-x" title="ປ່ຽນ Token">🔑</button>
+      </div>
+      <div class="card y big"><div class="ttl"><span class="ic">${IC.coin}</span>ລາຍຮັບທັງໝົດ <small>ກີບ</small></div><div class="row" data-k="rev"></div><div id="fprt-tp"></div></div>
+      <div class="grid">
+        <div class="card g"><div class="ttl"><span class="ic">${IC.car}</span>ຈຳນວນລົດເຂົ້າ <small>ຄັນ</small></div><div class="row" data-k="vin"></div></div>
+        <div class="card o"><div class="ttl"><span class="ic">${IC.car}</span>ຈຳນວນລົດອອກ <small>ຄັນ</small></div><div class="row" data-k="vout"></div></div>
+        <div class="card g"><div class="ttl"><span class="ic">${IC.ppl}</span>ຈຳນວນຄົນເຂົ້າ <small>ຄົນ</small></div><div class="row" data-k="pin"></div></div>
+        <div class="card o"><div class="ttl"><span class="ic">${IC.ppl}</span>ຈຳນວນຄົນອອກ <small>ຄົນ</small></div><div class="row" data-k="pout"></div></div>
+      </div>
+    </div>`;
+    root.querySelector('#fprt-x').onclick = () => showLogin();
+    mountLogin();
+    root.querySelector('#fprt-fs').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else root.requestFullscreen && root.requestFullscreen().catch(() => {}); };
+    const cpSel = root.querySelector('#fprt-cp'); cpSel.value = S.cp;
+    cpSel.onchange = () => { S.cp = cpSel.value; save(); prev = {}; render(); };
+    root.classList.add('open');
+    // Embedded in another website (iframe): always show the dashboard, no close/toggle button
+  }
+
+
+  // ---------- login (paste token) ----------
+  const SEND_BM = "javascript:(()=>{const m=JSON.stringify(sessionStorage).match(/eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+/);if(!m){alert('ບໍ່ພົບ Token — ກະລຸນາ login FinPass ກ່ອນ');return}window.open('" + location.origin + location.pathname + "#t='+m[0],'fpmonitor')})()";
+  const COPY_BM = "javascript:(()=>{const m=JSON.stringify(sessionStorage).match(/eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+/);if(!m){alert('ບໍ່ພົບ Token — ກະລຸນາ login FinPass ກ່ອນ');return}navigator.clipboard.writeText(m[0]).then(()=>alert('ກັອບ Token ແລ້ວ ✓\\nໄປວາງໃນໜ້າ FinPass Monitor'),()=>prompt('ກັອບ Token ນີ້:',m[0]))})()";
+  let lg;
+  function mountLogin() {
+    lg = document.createElement('div'); lg.id = 'fprt-login';
+    lg.innerHTML = `<div class="lgc">
+      <div class="brand"><div class="logo">${IC.bridge}</div><div><h1>ດ່ານສາກົນຂົວມິດຕະພາບ ແຫ່ງທີ 1</h1><div class="sub1">ເຊື່ອມຕໍ່ກັບ FinPass</div></div></div>
+      <div class="lgmsg" id="fprt-lgmsg"></div>
+      <ol>
+        <li>ເຮັດຄັ້ງດຽວ: ລາກປຸ່ມ <a class="bmk snd" href="#">📊 ເປີດ FinPass Monitor</a> ໄປໃສ່ແຖບ Bookmark (<b>Ctrl+Shift+B</b>)</li>
+        <li>ເປີດ <a href="https://finpass-dashboard.finlink.la/logger" target="_blank" rel="noopener">FinPass Logger</a> ແລ້ວ login</li>
+        <li>ຢູ່ໜ້າ Logger ກົດ <b>📊 ເປີດ FinPass Monitor</b> → ໜ້ານີ້ຈະເປີດ ແລະ ເຊື່ອມຕໍ່ເອງ</li>
+      </ol>
+      <div class="lgnote">ຫຼື ວາງ Token ເອງ (<a class="bmk cpy" href="#" style="font-size:.85em">📋 ກັອບ Token</a> ຢູ່ໜ້າ Logger ແລ້ວ Ctrl+V):</div>
+      <textarea id="fprt-tok" rows="3" placeholder="ວາງ Token ທີ່ນີ້ (eyJ...)"></textarea>
+      <div class="lgrow"><button class="b go" id="fprt-go">ເຊື່ອມຕໍ່</button><span class="lgerr" id="fprt-err"></span></div>
+      <div class="lgnote">Token ໃຊ້ໄດ້ປະມານ 12 ຊົ່ວໂມງ ແລະ ເກັບໄວ້ໃນ browser ເຄື່ອງນີ້ເທົ່ານັ້ນ. ຢ່າສົ່ງ Token ໃຫ້ຄົນອື່ນ.</div>
+    </div>`;
+    root.appendChild(lg);
+    lg.querySelector('.bmk.snd').setAttribute('href', SEND_BM);
+    lg.querySelector('.bmk.cpy').setAttribute('href', COPY_BM);
+    lg.querySelectorAll('.bmk').forEach(a => a.onclick = e => { e.preventDefault(); alert('ໃຫ້ລາກປຸ່ມນີ້ໄປໃສ່ແຖບ Bookmark'); });
+    const go = () => {
+      const jwt = jwtOf(lg.querySelector('#fprt-tok').value), err = lg.querySelector('#fprt-err');
+      if (!jwt) { err.textContent = 'ບໍ່ແມ່ນ Token ທີ່ຖືກຕ້ອງ'; return; }
+      if (expOf(jwt) <= Date.now()) { err.textContent = 'Token ນີ້ໝົດອາຍຸແລ້ວ'; return; }
+      setToken(jwt); err.textContent = ''; lg.querySelector('#fprt-tok').value = ''; lg.classList.remove('show');
+    };
+    lg.querySelector('#fprt-go').onclick = go;
+    lg.querySelector('#fprt-tok').addEventListener('paste', () => setTimeout(go, 50));
+  }
+  function showLogin(msg) {
+    if (!lg) return;
+    if (lg.classList.contains('show') && !msg) return;
+    lg.querySelector('#fprt-lgmsg').textContent = msg || '';
+    lg.classList.add('show');
+  }
+
+  function coverage() {
+    const now = new Date(), today = dstr(now), ym = today.slice(0, 7), y = today.slice(0, 4);
+    let mHave = 0, yHave = 0;
+    const mNeed = now.getDate() - 1;
+    const yNeed = Math.round((new Date(today + 'T12:00:00') - new Date(y + '-01-01T12:00:00')) / 864e5);
+    for (const d in S.days) { if (d < today && d.startsWith(ym)) mHave++; if (d < today && d.startsWith(y)) yHave++; }
+    return { mHave, mNeed, yHave, yNeed };
+  }
+
+  function render(flash) {
+    if (!root) return;
+    const today = S.today ? S.today.date : dstr(new Date());
+    const tAgg = S.today ? sumSel(aggByCp(S.today.recs)) : EMPTY();
+    let mAgg = tAgg, yAgg = tAgg;
+    for (const d in S.days) {
+      if (d >= today) continue;
+      const a = sumSel(S.days[d]);
+      if (d.slice(0, 7) === today.slice(0, 7)) mAgg = plus(mAgg, a);
+      if (d.slice(0, 4) === today.slice(0, 4)) yAgg = plus(yAgg, a);
+    }
+    const cov = coverage();
+    root.querySelectorAll('.row[data-k]').forEach(row => {
+      const k = row.dataset.k;
+      const vals = [['ມື້ນີ້', tAgg[k], ''], ['ເດືອນນີ້', mAgg[k], cov.mHave < cov.mNeed ? `ມີຂໍ້ມູນ ${cov.mHave + 1}/${cov.mNeed + 1} ມື້` : ''], ['ປີນີ້', yAgg[k], cov.yHave < cov.yNeed ? `ມີຂໍ້ມູນ ${cov.yHave + 1}/${cov.yNeed + 1} ມື້` : '']];
+      if (!row.children.length) row.innerHTML = vals.map(() => '<div><div class="lbl"></div><div class="v"></div><div class="cov"></div></div>').join('');
+      vals.forEach(([l, v, c], i) => {
+        const cell = row.children[i], el = cell.querySelector('.v'), key = k + i;
+        cell.querySelector('.lbl').textContent = l; cell.querySelector('.cov').textContent = c;
+        el.textContent = fmt(v);
+        if (i === 2) row.style.setProperty('--n', Math.max(6, ...vals.map(x => fmt(x[1]).length)));
+        if (prev[key] !== undefined && prev[key] !== v) { el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 900); const cd = row.closest('.card'); cd.classList.add('pulse'); clearTimeout(cd._pt); cd._pt = setTimeout(() => cd.classList.remove('pulse'), 1200); }
+        prev[key] = v;
+      });
+    });
+    root.querySelector('#fprt-sub').textContent = 'ສະຖິຕິ Realtime · ' + (CP_CODE[S.cp] || S.cp);
+    { const nm = CP_NAME[S.cp] || CP_NAME.ALL, h = root.querySelector('#fprt-h1'); if (h && h.textContent !== nm) h.textContent = nm; }
+    const stEl = root.querySelector('#fprt-st'); stEl.classList.toggle('on', live); stEl.querySelector('span').textContent = live ? 'LIVE' : status;
+    const op = isOpen();
+    const opEl = root.querySelector('#fprt-open');
+    opEl.textContent = op ? 'ດ່ານເປີດ · ປິດ 22:00' : 'ດ່ານປິດ · ເປີດ 06:00';
+    opEl.style.color = op ? '#2dd4bf' : '#fb923c';
+    const u = lastUpdate || new Date();
+    const te = TEXP ? new Date(TEXP) : null;
+    root.querySelector('#fprt-upd').textContent = 'ອັບເດດ ' + pad(u.getHours()) + ':' + pad(u.getMinutes()) + ':' + pad(u.getSeconds()) + (te ? ' · Token ຮອດ ' + pad(te.getHours()) + ':' + pad(te.getMinutes()) : '');
+    root.querySelector('#fprt-tp').innerHTML = todayProg != null ? `<div class="note">ກຳລັງດຶງຂໍ້ມູນມື້ນີ້ ${Math.round(todayProg * 100)}%</div><div class="bar"><b style="width:${todayProg * 100}%"></b></div>` : `<div class="note">ມື້ນີ້: ${fmt(tAgg.n)} ທຸລະກຳ ສຳເລັດ</div>`;
+  }
+
+  function boot() { mount(); render(); start(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+})();
+
+</script>
+</body>
+</html>
